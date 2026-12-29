@@ -42,7 +42,7 @@ The standalone entry point drives the preview unattended, for testing
 Copy/Save/the language selector without a human. Build the two files with
 `node lib/snap.mjs --selection F --window F --request R --out I`, then run
 `OMACODESNAP_INPUT=I OMACODESNAP_REQUEST=R OMACODESNAP_ROOT=$PWD
-OMACODESNAP_PREVIEW_PNG=… OMACODESNAP_AUTO=copy|save|shot|lang:<id>
+OMACODESNAP_PREVIEW_PNG=… OMACODESNAP_AUTO=copy|save|markdown|shot|lang:<id>
 OMACODESNAP_MODE=preview qs -p app/Main.qml`. These hooks exist only there;
 the shell service's IPC takes a run id and nothing else (ADR-0013).
 

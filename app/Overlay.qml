@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import "Grab.js" as Grab
+import "Confirm.mjs" as Confirm
 
 // The live preview window (ADR-0003). Reusable, host-agnostic component:
 // every input arrives as a constructor property, never read from the
@@ -56,7 +57,11 @@ FloatingWindow {
     readonly property int buttonSpacing: 8
     readonly property int barPaddingX: 12
     readonly property real fitFraction: 0.8
-    readonly property int minWindowWidth: 360
+    // Wide enough for every button in the bar. When something needs
+    // confirming, room for the longer "anyway" label is there from the
+    // start, so the first press never resizes the window.
+    readonly property int minWindowWidth: needsConfirm ? 750 : 690
+    readonly property int secretStripHeight: 64
     readonly property int labelPixelSize: 13
     readonly property int smallPixelSize: 11
     readonly property int popupItemHeight: 30
@@ -101,6 +106,8 @@ FloatingWindow {
     property var request: null
     property bool languageBusy: false
     property bool popupOpen: false
+    // True from the start of a grab until its image has been written.
+    property bool grabbing: false
     property bool autoStarted: false
     property bool _closing: false
 
@@ -117,6 +124,20 @@ FloatingWindow {
     // other's setting: `reHighlight()` below always resends both.
     readonly property bool wrapEnabled: input && input.snap ? input.snap.wrap !== false : true
     readonly property int wrapWidth: input && input.snap && typeof input.snap.wrapWidth === "number" ? input.snap.wrapWidth : 80
+    // The secret check (lib/secrets.mjs) ran with the highlighting; this only
+    // shows its answer. An answer that is missing or failed is treated like
+    // a finding: "not checked" must never look like "nothing found".
+    readonly property var secretCheck: input && input.secrets ? input.secrets : null
+    readonly property bool needsConfirm: input !== null && (secretCheck === null || secretCheck.ok !== true || secretCheck.findings.length > 0)
+    readonly property string secretSummary: secretCheck ? secretCheck.summary : "The check for secrets did not run on this snap"
+    // Whether flagged values are replaced in this snap. Round-trips through
+    // `input` like the wrap state, so a language or wrap change keeps it.
+    readonly property bool secretsHidden: secretCheck !== null && secretCheck.hidden === true
+    readonly property bool secretsShown: needsConfirm && secretCheck !== null && secretCheck.ok === true && !secretsHidden
+    property var confirmState: Confirm.IDLE
+    onInputChanged: confirmState = Confirm.IDLE
+    readonly property int stripHeight: needsConfirm ? secretStripHeight : 0
+
     readonly property string picturesDir: request && request.pictures ? request.pictures : ""
 
     // Same Hyprland-scale correction as Main.qml's render mode; see Grab.js.
@@ -136,7 +157,7 @@ FloatingWindow {
     readonly property real idealFit: {
         if (!snapItem || snapItem.width <= 0 || snapItem.height <= 0) return 1;
         const byWidth = (maxContentWidth - 2 * margin) / snapItem.width;
-        const byHeight = (maxContentHeight - barHeight - 2 * margin) / snapItem.height;
+        const byHeight = (maxContentHeight - barHeight - stripHeight - 2 * margin) / snapItem.height;
         return Math.min(1, byWidth, byHeight);
     }
     readonly property real fit: {
@@ -145,7 +166,7 @@ FloatingWindow {
     }
 
     readonly property int idealWidth: Math.round(Math.max(minWindowWidth, Math.min(snapItem.width * idealFit + 2 * margin, maxContentWidth)))
-    readonly property int idealHeight: Math.round(Math.min(snapItem.height * idealFit + barHeight + 2 * margin, maxContentHeight))
+    readonly property int idealHeight: Math.round(Math.min(snapItem.height * idealFit + barHeight + stripHeight + 2 * margin, maxContentHeight))
 
     implicitWidth: idealWidth
     implicitHeight: idealHeight
@@ -211,6 +232,7 @@ FloatingWindow {
             } catch (e) {
                 console.error("preview: invalid input JSON at " + previewWindow.inputPath + ": " + e);
             }
+            previewWindow.languageBusy = false;
             // Only once an OMACODESNAP_AUTO=lang:<id>|wrap:<...> run's own
             // re-highlight reload lands (autoStarted guards out this same
             // handler firing on the very first, ordinary load at startup) —
@@ -220,7 +242,10 @@ FloatingWindow {
                 autoLangShotTimer.restart();
             }
         }
-        onLoadFailed: (error) => console.error("preview: could not read " + previewWindow.inputPath + ": " + error);
+        onLoadFailed: (error) => {
+            previewWindow.languageBusy = false;
+            console.error("preview: could not read " + previewWindow.inputPath + ": " + error);
+        }
     }
 
     FileView {
@@ -243,10 +268,12 @@ FloatingWindow {
         id: languageProcess
         stdinEnabled: false
         onExited: (exitCode, exitStatus) => {
-            previewWindow.languageBusy = false;
+            // On success, still busy until the reload lands: until then the
+            // preview shows the old snap.
             if (exitCode === 0) {
                 inputFile.reload();
             } else {
+                previewWindow.languageBusy = false;
                 previewWindow.notify("OmaCodeSnap", "Re-highlight failed (see terminal)");
             }
         }
@@ -266,6 +293,24 @@ FloatingWindow {
         }
     }
 
+    // The Markdown goes in through stdin, so like the selection it is never
+    // in an argument list or a shell string.
+    Process {
+        id: markdownProcess
+        command: ["sh", "-c", 'exec wl-copy --type "text/plain;charset=utf-8"']
+        onStarted: {
+            write(previewWindow.input.markdown);
+            stdinEnabled = false;
+        }
+        onExited: (exitCode, exitStatus) => {
+            if (exitCode === 0) {
+                previewWindow.notify("OmaCodeSnap", "Copied as Markdown");
+            } else {
+                previewWindow.notify("OmaCodeSnap", "Copy failed: install the wl-clipboard package");
+            }
+        }
+    }
+
     Process {
         id: notifyProcess
         stdinEnabled: false
@@ -278,14 +323,15 @@ FloatingWindow {
     }
 
     // Closes once the auto-triggered action's own notification has finished,
-    // so `OMACODESNAP_AUTO=copy|save` is verifiable end to end (notification
-    // text included) without a human, then closes — never left open.
+    // so `OMACODESNAP_AUTO=copy|save|markdown` is verifiable end to end
+    // (notification text included) without a human, then closes — never left
+    // open.
     function finishAutoIfDue() {
         // Also covers a failed OMACODESNAP_AUTO=lang:<id>|wrap:<...> re-highlight
         // (its "Re-highlight failed" notification runs through here too, via
         // languageProcess.onExited) — the window must not sit open forever
         // just because the CLI call failed.
-        if (previewWindow.autoMode === "copy" || previewWindow.autoMode === "save" || previewWindow.autoLangId !== "" || previewWindow.autoWrapArg !== "") {
+        if (previewWindow.autoMode === "copy" || previewWindow.autoMode === "save" || previewWindow.autoMode === "markdown" || previewWindow.autoLangId !== "" || previewWindow.autoWrapArg !== "") {
             previewWindow.closeOverlay();
         }
     }
@@ -299,7 +345,11 @@ FloatingWindow {
     // `saveWrap` (the Wrap toggle and the width stepper, not a language
     // pick) adds `--save-wrap`, so the wrap setting chosen here becomes the
     // default for the next snap (lib/settings.mjs).
-    function reHighlight(lang, wrapOn, width, saveWrap) {
+    // Refused while an image is being grabbed: the reload could replace the
+    // snap under the grab with one nobody has confirmed (Neovim's selection
+    // is read afresh each time).
+    function reHighlight(lang, wrapOn, width, saveWrap, showSecrets = previewWindow.secretsShown) {
+        if (previewWindow.languageBusy || previewWindow.grabbing) return;
         previewWindow.languageBusy = true;
         const command = [
             "node", previewWindow.rootDir + "/lib/snap.mjs",
@@ -310,6 +360,7 @@ FloatingWindow {
             "--out", previewWindow.inputPath,
         ];
         if (saveWrap) command.push("--save-wrap");
+        if (showSecrets) command.push("--show-secrets");
         languageProcess.command = command;
         languageProcess.running = true;
     }
@@ -323,6 +374,13 @@ FloatingWindow {
     function toggleWrap() {
         const lang = previewWindow.currentLanguage === null ? "plain" : previewWindow.currentLanguage;
         previewWindow.reHighlight(lang, !previewWindow.wrapEnabled, previewWindow.wrapWidth, true);
+    }
+
+    // Hidden is the default; a wrong guess has to be reversible.
+    function toggleSecrets() {
+        if (!previewWindow.secretsHidden && !previewWindow.secretsShown) return;
+        const lang = previewWindow.currentLanguage === null ? "plain" : previewWindow.currentLanguage;
+        previewWindow.reHighlight(lang, previewWindow.wrapEnabled, previewWindow.wrapWidth, false, previewWindow.secretsHidden);
     }
 
     function setWrapWidth(width) {
@@ -342,29 +400,64 @@ FloatingWindow {
         previewWindow.selectLanguage(options[index]);
     }
 
-    function doCopy() {
+    // The only way to an output: every key, button and OMACODESNAP_AUTO
+    // action comes through here, so none can skip the confirmation
+    // (tests/confirm.test.mjs checks that). Returns whether it ran.
+    function requestAction(action) {
+        previewWindow.popupOpen = false;
+        if (previewWindow.input === null || previewWindow.languageBusy || previewWindow.grabbing) return false;
+        const result = Confirm.press(previewWindow.confirmState, action, previewWindow.needsConfirm, Date.now());
+        previewWindow.confirmState = result.state;
+        if (!result.run) return false;
+        if (action === "copy") previewWindow.doCopy();
+        else if (action === "save") previewWindow.doSave();
+        else if (action === "markdown") previewWindow.doMarkdown();
+        return true;
+    }
+
+    // Grabs the snap at export size and hands the result to `done`.
+    // `failure` is the notification if the grab cannot start, in which case
+    // its callback never comes.
+    function grabSnap(failure, done) {
         const size = Grab.exportSize(snapItem, snapItem.exportScale, previewWindow.screenScale);
-        snapItem.grabToImage(function (result) {
+        previewWindow.grabbing = true;
+        const started = snapItem.grabToImage(function (result) {
+            done(result);
+            previewWindow.grabbing = false;
+        }, Qt.size(size.width, size.height));
+        if (!started) {
+            previewWindow.grabbing = false;
+            previewWindow.notify("OmaCodeSnap", failure);
+        }
+    }
+
+    function doMarkdown() {
+        if (markdownProcess.running) return;
+        markdownProcess.stdinEnabled = true;
+        markdownProcess.running = true;
+    }
+
+    function doCopy() {
+        previewWindow.grabSnap("Copy failed: could not render the image", function (result) {
             if (!result.saveToFile(previewWindow.previewPngPath)) {
                 previewWindow.notify("OmaCodeSnap", "Copy failed: could not render the image");
                 return;
             }
             copyProcess.command = ["sh", "-c", 'exec wl-copy --type image/png < "$1"', "omacodesnap", previewWindow.previewPngPath];
             copyProcess.running = true;
-        }, Qt.size(size.width, size.height));
+        });
     }
 
     function doSave() {
-        const size = Grab.exportSize(snapItem, snapItem.exportScale, previewWindow.screenScale);
         const dir = previewWindow.picturesDir !== "" ? previewWindow.picturesDir : (Quickshell.env("HOME") + "/Pictures");
         const path = dir + "/omacodesnap-" + Qt.formatDateTime(new Date(), "yyyy-MM-dd_HH-mm-ss") + ".png";
-        snapItem.grabToImage(function (result) {
+        previewWindow.grabSnap("Save failed", function (result) {
             if (result.saveToFile(path)) {
                 previewWindow.notify("OmaCodeSnap", "Saved " + path);
             } else {
                 previewWindow.notify("OmaCodeSnap", "Save failed");
             }
-        }, Qt.size(size.width, size.height));
+        });
     }
 
     function doShot() {
@@ -377,9 +470,11 @@ FloatingWindow {
     function runAuto() {
         if (previewWindow.autoStarted || previewWindow.autoMode === "") return;
         previewWindow.autoStarted = true;
-        if (previewWindow.autoMode === "copy") previewWindow.doCopy();
-        else if (previewWindow.autoMode === "save") previewWindow.doSave();
-        else if (previewWindow.autoMode === "shot") previewWindow.doShot();
+        if (previewWindow.autoMode === "copy" || previewWindow.autoMode === "save" || previewWindow.autoMode === "markdown") {
+            // Waiting for a confirmation nobody will give: record what the
+            // preview shows and close.
+            if (!previewWindow.requestAction(previewWindow.autoMode)) previewWindow.doShot();
+        } else if (previewWindow.autoMode === "shot") previewWindow.doShot();
         else if (previewWindow.autoLangId !== "") {
             // selectLanguage() no-ops (never starts languageProcess, never
             // reloads) when the requested language is already current —
@@ -451,11 +546,18 @@ FloatingWindow {
                     }
                     return;
                 }
+                // A held key repeats; that is still one press.
                 if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                    previewWindow.doCopy();
+                    if (!event.isAutoRepeat) previewWindow.requestAction("copy");
                     event.accepted = true;
                 } else if (event.key === Qt.Key_S) {
-                    previewWindow.doSave();
+                    if (!event.isAutoRepeat) previewWindow.requestAction("save");
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_M) {
+                    if (!event.isAutoRepeat) previewWindow.requestAction("markdown");
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_H) {
+                    if (!event.isAutoRepeat) previewWindow.toggleSecrets();
                     event.accepted = true;
                 } else if (event.key === Qt.Key_Escape) {
                     previewWindow.closeOverlay();
@@ -474,7 +576,7 @@ FloatingWindow {
                 x: previewWindow.margin
                 y: previewWindow.margin
                 width: Math.max(1, previewWindow.width - 2 * previewWindow.margin)
-                height: Math.max(1, previewWindow.height - previewWindow.barHeight - 2 * previewWindow.margin)
+                height: Math.max(1, previewWindow.height - previewWindow.barHeight - previewWindow.stripHeight - 2 * previewWindow.margin)
                 clip: true
 
                 // Centred in whatever space the window has: scaled from
@@ -503,7 +605,82 @@ FloatingWindow {
                 onClicked: previewWindow.popupOpen = false
             }
 
-            // --- Bottom bar: [language selector] [warning] ... [Copy] [Save] [Close] ---
+            // --- Possible secrets: shown from the moment the preview opens ---
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: bar.top
+                height: previewWindow.stripHeight
+                visible: previewWindow.needsConfirm
+                color: previewWindow.colors ? previewWindow.colors.lighter_background : Qt.rgba(0, 0, 0, 1)
+
+                Rectangle {
+                    id: secretsButton
+                    anchors.right: parent.right
+                    anchors.rightMargin: previewWindow.barPaddingX
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: previewWindow.secretsHidden || previewWindow.secretsShown
+                    height: previewWindow.barHeight - 2 * previewWindow.buttonSpacing
+                    width: secretsLabel.implicitWidth + 2 * previewWindow.buttonPaddingX
+                    radius: previewWindow.buttonRadius
+                    color: secretsMouse.containsMouse
+                        ? (previewWindow.colors ? previewWindow.colors.selection : Qt.rgba(0, 0, 0, 1))
+                        : (previewWindow.colors ? previewWindow.colors.lighter_background : Qt.rgba(0, 0, 0, 1))
+                    Text {
+                        id: secretsLabel
+                        anchors.centerIn: parent
+                        text: previewWindow.secretsShown ? "Hide H" : "Show H"
+                        textFormat: Text.PlainText
+                        color: previewWindow.colors ? previewWindow.colors.foreground : Qt.rgba(0, 0, 0, 1)
+                        font.family: "monospace"
+                        font.pixelSize: previewWindow.labelPixelSize
+                    }
+                    MouseArea {
+                        id: secretsMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: previewWindow.toggleSecrets()
+                    }
+                }
+
+                Column {
+                    anchors.left: parent.left
+                    anchors.right: secretsButton.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: previewWindow.barPaddingX + previewWindow.buttonPaddingX
+                    anchors.rightMargin: previewWindow.buttonSpacing
+                    spacing: 2
+
+                    Text {
+                        width: parent.width
+                        text: previewWindow.secretSummary
+                        textFormat: Text.PlainText
+                        color: previewWindow.colors ? previewWindow.colors.yellow : Qt.rgba(0, 0, 0, 1)
+                        font.family: "monospace"
+                        font.pixelSize: previewWindow.labelPixelSize
+                        font.bold: true
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        width: parent.width
+                        text: ({
+                            copy: "Press Enter or Copy again to copy it anyway",
+                            save: "Press S or Save again to save it anyway",
+                            markdown: "Press M or Markdown again to copy it anyway",
+                        })[previewWindow.confirmState.armed] ?? "Check for anything missed. Copy, Markdown and Save need a second press"
+                        textFormat: Text.PlainText
+                        color: previewWindow.colors ? previewWindow.colors.foreground : Qt.rgba(0, 0, 0, 1)
+                        font.family: "monospace"
+                        font.pixelSize: previewWindow.smallPixelSize
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+
+            // --- Bottom bar: [language selector] [warning] ... [Copy] [Markdown] [Save] [Close] ---
             Rectangle {
                 id: bar
                 anchors.left: parent.left
@@ -674,7 +851,7 @@ FloatingWindow {
                         Text {
                             id: copyLabel
                             anchors.centerIn: parent
-                            text: "Copy ⏎"
+                            text: previewWindow.confirmState.armed === "copy" ? "Copy anyway ⏎" : "Copy ⏎"
                             textFormat: Text.PlainText
                             color: previewWindow.colors ? previewWindow.colors.background : Qt.rgba(0, 0, 0, 1)
                             font.family: "monospace"
@@ -684,7 +861,32 @@ FloatingWindow {
                             id: copyMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            onClicked: previewWindow.doCopy()
+                            onClicked: previewWindow.requestAction("copy")
+                        }
+                    }
+
+                    Rectangle {
+                        id: markdownButton
+                        height: previewWindow.barHeight - 2 * previewWindow.buttonSpacing
+                        width: markdownLabel.implicitWidth + 2 * previewWindow.buttonPaddingX
+                        radius: previewWindow.buttonRadius
+                        color: markdownMouse.containsMouse
+                            ? (previewWindow.colors ? previewWindow.colors.selection : Qt.rgba(0, 0, 0, 1))
+                            : (previewWindow.colors ? previewWindow.colors.lighter_background : Qt.rgba(0, 0, 0, 1))
+                        Text {
+                            id: markdownLabel
+                            anchors.centerIn: parent
+                            text: previewWindow.confirmState.armed === "markdown" ? "Markdown anyway M" : "Markdown M"
+                            textFormat: Text.PlainText
+                            color: previewWindow.colors ? previewWindow.colors.foreground : Qt.rgba(0, 0, 0, 1)
+                            font.family: "monospace"
+                            font.pixelSize: previewWindow.labelPixelSize
+                        }
+                        MouseArea {
+                            id: markdownMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: previewWindow.requestAction("markdown")
                         }
                     }
 
@@ -699,7 +901,7 @@ FloatingWindow {
                         Text {
                             id: saveLabel
                             anchors.centerIn: parent
-                            text: "Save S"
+                            text: previewWindow.confirmState.armed === "save" ? "Save anyway S" : "Save S"
                             textFormat: Text.PlainText
                             color: previewWindow.colors ? previewWindow.colors.foreground : Qt.rgba(0, 0, 0, 1)
                             font.family: "monospace"
@@ -709,7 +911,7 @@ FloatingWindow {
                             id: saveMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            onClicked: previewWindow.doSave()
+                            onClicked: previewWindow.requestAction("save")
                         }
                     }
 

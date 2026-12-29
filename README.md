@@ -95,6 +95,9 @@ Select some code and press **SUPER + ALT + SHIFT + S**. A preview window
 appears in about a second.
 
 - **Enter** or **Copy** puts the PNG on the clipboard.
+- **M** or **Markdown** copies the code itself instead, as a fenced code
+  block tagged with the language shown bottom-left. It is the same text the
+  image shows, without the line wrapping.
 - **S** or **Save** writes it to `~/Pictures` as `omacodesnap-<date>_<time>.png`.
 - The language button bottom-left shows what was detected. Click it, or
   press **Left**/**Right**, to pick another language or plain text. The
@@ -105,6 +108,20 @@ appears in about a second.
   you pick here is remembered for the next snap.
 - **Esc** or **Close** closes it. Pressing the binding again replaces the
   preview with a fresh snap.
+
+If the code looks like it contains a password, a token or a private key,
+the preview replaces it with dots, in the image and in the Markdown, and says
+what kind it was and on which line. **Copy**, **Markdown** and **Save** then
+each ask for a second press. **H** or **Show** brings the values back if the
+guess was wrong. The check runs on your machine. It recognises private key
+blocks, common API token formats, JWTs, passwords in connection strings, and
+values assigned to names like `password` or `API_KEY`. Long values that look
+randomly generated are treated as keys whatever they are called.
+
+It is a reminder, not a guarantee: no warning doesn't mean there is nothing
+secret in the snap, so look before you share. It skips passwords containing
+spaces, for example, and very short ones. It doesn't look at the filename in the
+header, and `bin/omacodesnap --fixture` doesn't run it.
 
 Selections are capped at 200 lines. Each snap reads the theme fresh, so
 switching Omarchy themes changes the next image with no restart.
